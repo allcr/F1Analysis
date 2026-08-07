@@ -27,4 +27,4 @@ quarto::quarto_render("analysis.qmd")
 
 ## Coming next
 
-A Bayesian extension modeling lap-time variance directly (rather than via post-hoc residual tests) with a heteroskedastic Stan model, thin-plate splines for tire degradation, and AR(1) autocorrelation for within-stint lap dependence.
+I'm retraining the Bayesian version of this model and refactoring it into a Shiny based web app for easy exploration. 
