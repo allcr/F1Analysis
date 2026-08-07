@@ -19,7 +19,7 @@ Results are checked two ways: a Brown-Forsythe/Levene test for equality of resid
 
 ## Reproducing this
 
-Data isn't shipped in this repo — it lives in a local QuestDB instance populated from FastF1, queried live when `analysis.qmd` renders. If you don't have that database, you can still read the full methodology and results in the PDF, or step through the code as documented logic.
+Data isn't shipped in this repo. It lives in a local QuestDB instance populated from FastF1, queried live when `analysis.qmd` renders. If you don't have that database, you can still read the full methodology and results in the PDF, or step through the code as documented logic.
 
 ```r
 quarto::quarto_render("analysis.qmd")
