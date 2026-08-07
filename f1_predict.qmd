@@ -1,0 +1,212 @@
+---
+title: "F1 Predict"
+author: "Craig Allen"
+date: today
+abstract: "I'm Blue Da be De da be Dai" 
+format: 
+  pdf:
+    latex_packages:
+      - float
+      - booktabs
+      - longtable
+    fig-pos: "H"
+    tbl-pos: "H"
+    documentclass: article
+    classoption: [letterpaper]
+    geometry:
+      - top=0.5in
+      - left=0.5in
+      - right=0.5in
+      - bottom=0.5in
+    pdf-engine: pdflatex
+    toc: false
+    number-sections: true
+    include-in-header:
+      text: |
+        \usepackage{amsmath}
+        \usepackage{float}
+        \usepackage{caption}
+execute:
+  echo: false
+  warning: false
+  message: false 
+bibliography: f1.bib
+
+---
+
+```{r setup}
+#| include: false
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(RPostgres)
+library(DBI)
+library(boot)
+library(car)
+library(lme4)
+library(buildmer)
+library(brms)  
+library(BradleyTerry2)
+knitr::opts_chunk$set(
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5,
+  out.width = "90%"
+)
+
+```
+
+
+```{r data-load}
+#| cache: true
+set.seed(1234)
+
+# Connect to QuestDB
+con <- dbConnect(
+  Redshift(),
+  dbname = "qdb",
+  host = "localhost",
+  port = 8812,
+  user = "admin",
+  password = "quest"
+)
+
+# Query with joins for weather and track status
+query <- "
+  select
+    year,
+    race_type,
+    event_name,
+    session_uid,
+    DriverId,
+    TeamId,
+    position,
+    GridPosition,
+    Laps,
+    Status,
+    case
+      when trim(Status) in (
+        'Finished','Lappped', '+ 6 Laps','+ 1 Lap') then False
+ else True end as dnf
+
+from session_results where race_type = 'R'
+and year = 2025
+ "
+
+df_raw <- dbGetQuery(con, query)
+dbDisconnect(con)
+
+
+```
+
+
+```{r init_BT}
+
+expand_to_pairs <- function(race_df) {
+  race_df |> 
+    filter(!dnf) |>  # handle DNFs separately
+    select(DriverId, position,GridPosition) |> 
+    cross_join(select(race_df, DriverId_2 = DriverId, position_2 = position,grid_2=GridPosition)) |> 
+    filter(DriverId < DriverId_2) |>  # avoid duplicates
+    mutate(
+      winner = if_else(position < position_2, DriverId, DriverId_2),
+      loser = if_else(position < position_2, DriverId_2, DriverId),
+      grid_diff = GridPosition - grid_2
+    )
+}
+
+
+all_pairs <- df_raw |> 
+  nest(.by = session_uid) |> 
+  mutate(pairs = map(data, expand_to_pairs)) |> 
+  unnest(pairs)
+
+pair_counts <- all_pairs |> 
+  summarise(
+    win1 = sum(winner == DriverId),
+    win2 = sum(winner == DriverId_2),
+    .by = c(DriverId, DriverId_2)
+  )
+
+all_drivers <- unique(c(pair_counts$DriverId, pair_counts$DriverId_2))
+
+pair_counts <- pair_counts |> 
+  mutate(
+    DriverId = factor(DriverId, levels = all_drivers),
+    DriverId_2 = factor(DriverId_2, levels = all_drivers)
+  )
+pair_counts_clean <- pair_counts_clean |> 
+  filter(!is.na(win1), !is.na(win2))
+
+```
+
+```{r runb-t}
+
+
+contests <- pair_counts_clean |> 
+  mutate(
+    player1 = factor(DriverId),
+    player2 = factor(DriverId_2),
+    outcome = as.numeric(position < position_2)
+  )
+all_drivers <- union(levels(contests$player1), levels(contests$player2))
+contests$player1 <- factor(contests$player1, levels = all_drivers)
+contests$player2 <- factor(contests$player2, levels = all_drivers)
+
+# Design matrix: +1 for player1, -1 for player2
+X1 <- model.matrix(~ player1 - 1, data = contests)
+X2 <- model.matrix(~ player2 - 1, data = contests)
+X_bt <- X1 - X2
+
+# Fit
+bt_glm <- glm(contests$outcome ~ X_bt - 1, family = binomial)
+
+# Extract abilities
+abilities <- coef(bt_glm)
+names(abilities) <- gsub("X_btplayer1", "", names(abilities))
+sort(abilities, decreasing = TRUE)
+```
+
+
+```{r head_to_head}
+contests |> 
+  filter(
+    (player1 == "max_verstappen" & player2 == "norris") |
+    (player1 == "norris" & player2 == "max_verstappen")
+  ) |> 
+  summarise(
+    norris_wins = sum(winner == "norris"),
+    verstappen_wins = sum(winner == "max_verstappen")
+  )
+
+```
+
+
+
+``` {r grid_check}
+X_bt <- X1 - X2
+
+bt_glm2 <- glm(
+  contests$outcome ~ X_bt +  contests$grid_diff - 1 - 1, 
+  family = binomial
+)
+
+abilities <- coef(bt_glm2)
+names(abilities) <- gsub("X_btplayer1", "", names(abilities))
+sort(abilities, decreasing = TRUE)
+
+```
+
+
+``` {r dnf_check}
+
+df_raw |> 
+     filter(DriverId %in% c("norris", "max_verstappen"), year == 2025) |> 
+     summarise(
+         races = n(),
+         dnfs = sum(dnf),
+         avg_position = mean(position[!dnf]),
+         .by = DriverId
+     )
+```
+

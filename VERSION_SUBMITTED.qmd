@@ -1,0 +1,716 @@
+---
+title: "STA9797 Final Project"
+subtitle: "Decomposing Driver Performance: Mean vs Variance in Formula 1"
+author: "Craig Allen"
+date: today
+format: 
+  pdf:
+    latex_packages:
+      - float
+      - booktabs
+      - longtable
+    fig-pos: "H"
+    tbl-pos: "H"
+    documentclass: article
+    classoption: [letterpaper]
+    geometry:
+      - top=0.5in
+      - left=0.5in
+      - right=0.5in
+      - bottom=0.5in
+    pdf-engine: pdflatex
+    toc: false
+    number-sections: true
+    include-in-header:
+      text: |
+        \usepackage{amsmath}
+        \usepackage{float}
+        \usepackage{caption}
+execute:
+  echo: false
+  warning: false
+  message: false 
+
+---
+
+```{r setup}
+#| include: false
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(nanoparquet)
+library(RPostgres)
+library(DBI)
+library(boot)
+library(car)
+library(lme4)
+library(buildmer)
+
+knitr::opts_chunk$set(
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5,
+  out.width = "90%"
+)
+
+```
+
+
+# Introduction
+
+## Background Information
+
+
+  In motorsport, driver performance can be decomposed into two distinct components. Mean lap time captures raw pace, or how fast a driver is on average. Variance in lap times captures consistency, including driving errors, tire management, traffic handling, and adaptability to changing conditions.
+
+Championships are decided by cumulative points rather than peak speed. As a result, reducing lap-to-lap variability can be as important as improving average pace. A driver who makes fewer mistakes and avoids costly outlier laps may outperform a faster but more volatile competitor over a season.
+
+This study explicitly separates mean performance from variability in order to evaluate which component best explains Norris's championship success.
+
+### Goal and Contribution of This Study
+
+This project addresses two primary research questions:
+
+1. Can driver consistency be quantified separately from raw pace after controlling for car performance?
+2. Did Lando Norris's improvement from 2023 to 2025 result primarily from:
+  - H1a: improved mean lap times, or
+- H1b: reduced lap-to-lap variance (greater consistency)?
+  
+  Using a hierarchical mixed effects model, this analysis isolates driver performance from team-year car effects and then examines residual variance patterns over time. The contribution of this study is to demonstrate that Norris's championship was driven primarily by consistency rather than superior gains in raw speed.
+
+
+
+# Description of Data and EDA Insights
+
+## Data Sources and Variables
+
+
+All data were obtained using the FastF1 Python library. The dataset includes all completed race sessions from the 2022--2025 seasons. Laps recorded during rainfall or using wet or intermediate tires were excluded to ensure comparability of dry-weather performance.
+
+Lap times were normalized by dividing each lap by the fastest lap ever recorded at that circuit during the current regulatory era. This normalization allows comparison across tracks of differing lengths while preserving within-event performance differences.
+
+Drivers are referenced using standard three-letter abbreviations (e.g., NOR for Norris, VER for Verstappen). A complete mapping appears in the Appendix.
+
+
+
+```{r data-load}
+#| cache: true
+set.seed(1234)
+
+# Connect to QuestDB
+con <- dbConnect(
+  Redshift(),
+  dbname = "qdb",
+  host = "localhost",
+  port = 8812,
+  user = "admin",
+  password = "quest"
+)
+
+# Query with joins for weather and track status
+query <- "WITH clean_laps AS (
+    SELECT
+        l.event_timestamp,
+        l.session_uid,
+        l.Driver,
+        l.DriverNumber,
+        l.Team,
+        l.LapNumber,
+        l.LapTime / 1e9 AS lap_time_seconds,
+        l.IsPersonalBest,
+        l.event_name,
+        l.Stint,
+        l.year,
+        l.Compound,
+        l.TyreLife,
+        l.race_type,
+        w.Rainfall,
+        w.AirTemp,
+        w.TrackTemp,
+        ts.Status AS track_status
+    FROM laps_ts l 
+    ASOF JOIN weather_ts w ON (l.session_uid = w.session_uid) 
+    ASOF JOIN track_status_ts ts ON (l.session_uid = ts.session_uid)
+    WHERE l.race_type IN ('R')
+      AND l.LapTime > 0
+      and w.Rainfall = False
+      AND l.IsAccurate = True
+),
+normalized_laps AS (
+    SELECT
+        cl.*,
+        c.circuit_length_km,
+        cl.lap_time_seconds / c.reference_lap_seconds AS pct_of_reference
+    FROM clean_laps cl
+    INNER JOIN circuits c ON cl.event_name = c.event_name
+    WHERE cl.track_status IN ('1')
+)
+SELECT * FROM normalized_laps ORDER BY event_timestamp"
+
+df_raw <- dbGetQuery(con, query)
+dbDisconnect(con)
+```
+
+```{r data-prep}
+# Data preparation
+df <- df_raw |> 
+
+  mutate(LapNumber = as.numeric(LapNumber)) |> 
+  mutate(across(where(is.character), as.factor)) 
+
+# Filter to race laps with dry compounds only, no rain
+df <- subset(df, race_type == "R" & 
+               Compound %in% c("HARD", "MEDIUM", "SOFT") ) 
+
+# Create derived variables
+df$TyreLife_sq <- df$TyreLife^2
+df$stint_id <- paste(df$Driver, df$event_name, df$year, df$Stint, sep = "_")
+# Remove extreme outliers using percentile filter
+# 
+df <- df |> 
+  filter(pct_of_reference < quantile(pct_of_reference, 0.99))
+
+# Calculate strategy variables
+df <- df |>
+  group_by(Driver, event_name, year) |>
+  mutate(
+    total_stints = max(Stint),              # 2 = 1-stop, 3 = 2-stop, 4 = 3-stop
+    stint_length = max(TyreLife),           # Within each stint
+    strategy_type = case_when(
+      total_stints == 2 ~ "1-stop",
+      total_stints == 3 ~ "2-stop", 
+      total_stints >= 4 ~ "3-stop"
+    )
+  ) |>
+  ungroup()
+
+# Set factor reference levels
+df$Compound <- relevel(factor(df$Compound), ref = "HARD")
+```
+
+### DataCard
+
+| Variable | Description | Type | Source |
+|:---------|:------------|:-----|:-------|
+| `pct_of_reference` | Lap time / reference lap time (normalized) | Numeric | Calculated |
+| `Driver` | 3-letter driver code (VER, NOR, etc.) | Factor | FastF1 |
+| `Team` | Constructor name | Factor | FastF1 |
+| `year` | Season (2022, 2023, 2024, 2025) | Numeric | FastF1 |
+| `event_name` | Grand Prix name | Factor | FastF1 |
+| `LapNumber` | Lap within race (proxy for fuel load) | Numeric | FastF1 |
+| `Stint` | Stint number (resets at pit stop) | Numeric | FastF1 |
+| `stint_id` | Unique stint identifier | Factor | Calculated |
+| `Compound` | SOFT, MEDIUM, HARD | Factor | FastF1 |
+| `TyreLife` | Laps driven on current tire set | Numeric | FastF1 |
+| `TyreLife_sq` | Quadratic tire life for degradation modeling | Numeric | Calculated |
+
+: Variable Descriptions {#tbl-datacard}
+
+We use the fastest lap in seconds recorded per track during this regulatory era as our reference time. We divided each lap time per event by the reference time to normalize the lap time for differing track lengths. 
+
+The Stint refers to the number of times a driver has stopped in the pit lane. The stint starts at one and increments each time. The driver will enter the pit lane if the car is sufficently damaged or during a mandated tire change (teams are required to use two different tire compounds per race). The stint_id is a normalized field so that the stint for each race and year can be uniquely identified. 
+
+Three tire compounds are available at every race for normal, non-wet track conditions: soft, medium, and hard. The names refer to the makeup of the rubber in the tire and how long they are expected to last. Soft tires are the fastest, providing the most grip to the track,  and have the shortest lifespan (referred to as degradation). Hard tires will have the longest lifespan and are the slowest as they provide less grip.  
+
+`TyreLife` and `TyreLife_sq` refer to the number of laps the currently equipped tire has been used for. The life is squared to better represent the quadratic influence of tire degradation on lap speed. This will be justified later in the report. 
+
+`LapNumber` is the lap number for each race. In this analysis it is used as a stand in to model effect of the changing weight of the car during the race as it burns fuel. Each car starts with approximately 110 kilograms of fuel. The amount of fuel burned varies on a number of factors outside the scope of this model such as individual car configurations and the style of the driver. 
+
+```{r data-summary}
+# Summary statistics
+n_laps <- format(nrow(df), big.mark = ",")
+n_drivers <- n_distinct(df$Driver)
+n_races <- n_distinct(paste(df$event_name, df$year))
+n_tracks <- n_distinct(paste(df$event_name))
+n_stints <- format(n_distinct(df$stint_id), big.mark = ",")
+n_teams <- n_distinct(df$Team)
+year_range <- paste(min(df$year), max(df$year), sep = "-")
+
+data_summary <- tibble(
+  Metric = c("Total Laps", "Unique Drivers", "Teams", "Race Events","Unique Tracks", "Unique Stints", "Seasons"),
+  Value = c(n_laps, n_drivers, n_teams, n_races,n_tracks, n_stints, year_range)
+)
+
+kable(data_summary, 
+      caption = "Dataset Summary Statistics",
+      booktabs = TRUE,
+      align = c("l", "r")) 
+  
+```
+
+## EDA Part I: Correlation and Association Analysis
+
+### Numeric Variable Correlations
+
+
+
+```{r correlation-analysis}
+# Select numeric variables for correlation
+numeric_vars <- df |>
+  dplyr::select(pct_of_reference, TyreLife, LapNumber) |>
+  drop_na()
+
+cor_matrix <- round(cor(numeric_vars), 3)
+
+kable(cor_matrix,
+      caption = "Correlation Matrix: Numeric Variables",
+      booktabs = TRUE) |>
+  kable_styling(latex_options = c("hold_position", "scale_down"))
+```
+Correlation analysis reveals expected relationships among numeric variables. `LapNumber` and `TyreLife `are positively correlated, as both increase during a stint. Normalized lap time shows a stronger negative correlation with `LapNumber` than with `TyreLife`, reflecting the dominant effect of fuel burn-off.
+
+### Compound Distribution by Event
+
+A chi-squared test of independence indicates that tire compound selection varies significantly by event, consistent with known strategic differences across circuits.
+
+```{r compound-chi-sq}
+# Chi-squared test: Compound vs Event (meaningful - track characteristics drive tire choice)
+compound_event_table <- df |>
+  droplevels() |>
+  with(table(Compound, event_name))
+
+chi_test <- chisq.test(compound_event_table, simulate.p.value = TRUE, B = 2000)
+
+chi_results <- tibble(
+  Test = "Compound vs Event",
+  `X-squared` = round(chi_test$statistic, 2),
+  `p-value` = format.pval(chi_test$p.value, digits = 3)
+)
+
+kable(chi_results,
+      caption = "Chi-Squared Test: Compound Selection by Event",
+      booktabs = TRUE) 
+  
+```
+
+The significant association indicates that tire compound selection varies by track, reflecting different circuit characteristics and strategic requirements. This aligns with fan knowledge that teams prepare tire strategies for each circuit ahead of time. 
+
+## EDA Part II: Visualizations
+
+
+### Tire Degradation Curves
+
+```{r degradation-curves}
+#| fig-cap: "Tire Degradation by Compound (LOESS Smoothing)"
+#| fig-height: 4
+
+df |>
+  filter(Driver %in% c('NOR')) |>
+  filter(TyreLife <= 40) |>
+  ggplot(aes(x = TyreLife, y = pct_of_reference, color = Compound)) +
+  geom_smooth(method = "loess", se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = c("HARD" = "#333333", "MEDIUM" = "#CC9900", "SOFT" = "#CC0000")) +
+  labs(
+    title = 'Tire Degredation Example (Norris Only) LOESS Smoothing',
+    x = "Tire Life (Laps)",
+    y = "Normalized Lap Time"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+ Non-linear degradation is evident, with SOFT tires showing steeper degradation and much wider error approximations after approximately 15-20 laps. This motivates the quadratic `TyreLife` term in the model. We also see the consistency of each tire is different. In the soft tire, we can also see the phenomena of "warm" tires, that tires have to achieve a certain temperature to perform properly as warmer tires are able to grip to the track better than cooler tires. 
+
+
+
+# Procedure of Model Implementation and Results
+
+## Building the Mixed Effect Model
+
+### Model Specification
+
+The hierarchical structure of F1 data motivates a linear mixed effects model. Laps are nested within stints (same tire set), stints are nested within driver-race combinations, and drivers are associated with teams whose performance varies across seasons. This structure creates non-independence that ordinary least squares cannot handle. The mixed effects framework addresses this by partitioning variance into fixed effects (systematic differences due to driver, track, tire compound) and random effects (stint-level correlation from shared fuel load and track position, team-year variation in car performance). The random intercept for stint captures within-stint correlation, while the team-year random effect isolates car performance changes from driver improvement, enabling valid inference on whether Norris's championship success reflects genuine driver development or simply McLaren's car gains.
+
+
+```{r model-base}
+#| cache: true
+#| echo: false
+
+mod <- lmer(
+pct_of_reference ~ year + Driver + Driver:year + 
+    event_name + LapNumber + Stint  +
+    Compound * TyreLife + Compound:TyreLife_sq +
+    (1|stint_id) + (1|Team:year),
+  data = df
+)
+
+```
+
+The model is specified as: 
+
+
+$$
+\text{pct\_of\_reference}_{ijks} = \beta_0 + \beta_1 \text{year}_s + \beta_2 \text{Driver}_i + 
+\beta_3 (\text{Driver}_i \times \text{year}_s) + \mathbf{X}\boldsymbol{\gamma} + 
+u_{\text{stint}} + v_{k,s} + \epsilon
+$$
+
+
+where:
+- $X$ included fixed effects
+- $i$ indexes laps
+- $j$ indexes drivers
+- $k$ indexes teams
+- $t$ indexes seasons
+- $l$ indexes events
+- $u_{stint}$ is a random intercept for stint
+- $v_{Team:year}$ is a random intercept capturing car performance
+- $\epsilon$ is the residual error. 
+
+This structure isolates driver improvement from team-level car development.
+
+
+
+## Team:year Effects (Car Performance)
+
+We will restrict this analysis the top teams over the last few years: Ferrari, McLaren, Red Bull, and Mercedes. In this section we will try to isolate the impact of development on the car from the lap time. 
+
+```{r team-year-effects}
+# Extract Team:year effects
+team_year_coefs <- ranef(mod)$`Team:year`
+team_year_effects <- data.frame(
+  Team_year = rownames(team_year_coefs),
+  intercept = team_year_coefs[["(Intercept)"]],
+  row.names = NULL
+) |>
+  tidyr::separate(Team_year, into = c("Team", "Year"), sep = ":", remove = FALSE) |>
+  mutate(
+    effect_pct = round((intercept - mean(intercept)) * 100, 4)  # deviation from mean
+  )
+# Display key teams
+key_teams <- c("Red Bull Racing", "McLaren", "Ferrari", "Mercedes")
+team_display <- team_year_effects |>
+  filter(Team %in% key_teams) |>
+  dplyr::select(Team,Year, `Effect (%/year)` = effect_pct, ) |>
+  arrange(Team,Year,`Effect (%/year)`)
+
+kable(team_display,
+      caption = "Team:year Effects ( negative = improving)",
+      booktabs = TRUE,
+      align = c("l", "r", "r")) 
+  
+```
+
+Negative values indicate the team's car is getting faster each year. What is interesting for our analysis is that McLaren as a team did not actually get faster in the 2025 season, suggesting that Norris's championship cannot be attributed solely to superior car development. This stands to reason as the every team in Formula One is constantly working to upgrade their cars. Developments will have diminishing returns as other teams race to find a competitive edge.
+
+
+## Driver Improvement Slopes
+
+```{r driver-slopes}
+# Extract Driver:year slopes with robust SEs
+# 
+library(broom.mixed)
+driver_year_coefs <- tidy(mod, effects = "fixed") |>
+    filter(str_detect(term, "year.*:Driver"))
+driver_year_se <- sqrt(diag(vcov(mod)))[grep("year.*:Driver", names(fixef(mod)))]
+
+
+driver_slopes <- data.frame(
+    Driver = gsub("year:Driver", "", driver_year_coefs$term),
+    slope = driver_year_coefs$estimate,
+    se = driver_year_se,
+    row.names = NULL
+) |>
+  mutate(
+    slope_pct = round(slope * 100, 4),
+    t_value = round(slope / se, 2),
+  ) |>
+  arrange(slope_pct)
+
+kable(driver_slopes |> 
+        dplyr::select(Driver, `Slope (%/year)` = slope_pct),
+      caption = "Driver Improvement Rates (negative = improving)",
+      booktabs = TRUE,
+      align = c("c", "c")) 
+  
+```
+
+
+
+```{r norris-slope-bootstrap}
+#| cache: true
+#| echo: false
+#| output: false 
+set.seed(1234)
+## Using a small number of simulations because this takes quite a while
+## 
+get_norris_rel <- function(fit)  fixef(fit)["year:DriverNOR"]
+get_norris_abs <- function(fit) fixef(mod)["year"] + fixef(fit)["year:DriverNOR"]
+
+if (!file.exists("rel_boot_results.rds")) {
+rel_norris_boot_norris <- bootMer(mod, FUN = get_norris_rel,
+                       nsim = 500,
+                       parallel = "multicore",
+                       ncpus = 12,
+                       type = "parametric")
+
+saveRDS(rel_norris_boot_norris, "rel_boot_results.rds") } else {
+  rel_norris_boot_norris <- readRDS("rel_boot_results.rds")
+}
+
+if (!file.exists("abs_boot_results.rds")) {
+abs_norris_boot_norris <- bootMer(mod, FUN = get_norris_abs,
+                       nsim = 500,
+                       parallel = "multicore",
+                       ncpus = 12,
+                       type = "parametric")
+
+saveRDS(abs_norris_boot_norris, "abs_boot_results.rds") } else {
+  rel_norris_boot_norris <- readRDS("abs_boot_results.rds")
+}
+confint(abs_norris_boot_norris, type = "perc")
+confint(rel_norris_boot_norris, type = "perc")
+
+
+```
+
+
+Norris demonstrated significant year-over-year improvement in mean lap times ($\beta$ = -0.015s/year, 95% bootstrap CI: [-0.020, -0.009]). However, this improvement was not significantly different from other drivers (interaction 95% CI: [-0.008, +0.003]), suggesting his championship competitiveness cannot be attributed soley to superior gains in mean performance relative to the field.
+
+This motivates examination of performance variance rather than mean performance alone.
+
+## Model Diagnostics
+
+```{r residuals-setup}
+# Extract residuals - use model.frame to get exact rows used in fitting
+model_df <- model.frame(mod)
+
+
+# Now vectors are guaranteed to align
+model_df$resid <- residuals(mod, type = "response")
+model_df$fitted <- fitted(mod)
+model_df$deviance_resid <- residuals(mod, type = "deviance")
+
+```
+
+```{r diagnostics}
+#| fig-cap: "Model Diagnostic Plots"
+#| fig-height: 7
+#| fig-width: 10
+
+par(mfrow = c(2, 2))
+
+# Residuals vs Fitted
+plot(model_df$fitted, model_df$resid,
+     xlab = "Fitted Values", ylab = "Response Residuals",
+     main = "Residuals vs Fitted", pch = 20, cex = 0.3, col = rgb(0, 0, 0, 0.15))
+abline(h = 0, col = "red", lwd = 2)
+
+# QQ Plot of deviance residuals
+qqnorm(model_df$deviance_resid, main = "Q-Q Plot (Deviance Residuals)", 
+       pch = 20, cex = 0.3)
+qqline(model_df$deviance_resid, col = "red", lwd = 2)
+
+# Scale-Location
+plot(model_df$fitted, sqrt(abs(model_df$deviance_resid)),
+     xlab = "Fitted Values", ylab = "Sqrt(|Deviance Residuals|)",
+     main = "Scale-Location", pch = 20, cex = 0.3, col = rgb(0, 0, 0, 0.15))
+
+# Residuals by Year
+boxplot(resid ~ year, data = model_df,
+        xlab = "Year", ylab = "Response Residuals",
+        main = "Residuals by Year")
+abline(h = 0, col = "red", lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+
+Model diagnostics indicate acceptable fit for inference. Residuals are centered at zero with no systematic patterns across fitted values or years, confirming the model adequately captures the fixed and random effect structure. The Q-Q plot shows approximate normality in the core of the distribution (plus or minus 2 SD), with mild positive skew in the extreme right tail corresponding to occasional slow laps. Both the residuals vs fitted and scale-location plots reveal heteroscedasticity, with variance increasing for higher fitted values (slower laps). This is a known feature of racing data where non-optimal conditions such as traffic, tire degradation, and fuel saving introduce greater variability. Given the large sample size (n = 73,000) and the robustness of mixed effects estimators to moderate departures from homoscedasticity and normality, these diagnostics support valid inference for the primary research questions.
+
+# Hypothesis Test Results and Conclusions
+
+## Consistency Metrics by Driver and Year
+
+
+Norris's residual standard deviation declined steadily from 2022 to 2025. Across this period, his lap-to-lap variability decreased by approximately 23 percent.
+
+```{r consistency-metrics}
+# Calculate consistency metrics
+# 
+model_df$resid <- residuals(mod)
+consistency_by_year <- model_df |>
+  group_by(Driver, year) |>
+  summarise(
+    mean_resid = mean(resid),
+    sd_resid = sd(resid),
+    iqr = IQR(resid),
+    n = n(),
+    .groups = "drop"
+  )
+
+# Display table
+consistency_display <- consistency_by_year |>
+  mutate(
+    `Mean (%)` = round(mean_resid * 100, 3),
+    `SD (%)` = round(sd_resid * 100, 3),
+    `IQR (%)` = round(iqr * 100, 3)
+  ) |>
+  dplyr::select(Driver, year, `Mean (%)`, `SD (%)`, `IQR (%)`, n) |>
+  arrange(Driver,year, `SD (%)`) |>
+  filter(Driver =="NOR")
+
+kable(consistency_display,
+      caption = "Driver Consistency Metrics by Year",
+      booktabs = TRUE,
+      align = c("l", "c", rep("r", 4))) |>
+  kable_styling(latex_options = c("hold_position", "scale_down"))
+```
+
+
+```{r brown-forsythe_2}
+library(car)
+norris_df <- model_df |> filter(Driver == "NOR")
+levene_result <-leveneTest(resid ~ factor(year), data = norris_df, center = median)
+levene_table <- tibble(
+  Test = "Levene's Test (Norris)",
+  `F-statistic` = round(levene_result$`F value`[1], 3),
+  df1 = levene_result$Df[1],
+  df2 = levene_result$Df[2],
+  `p-value` = format.pval(levene_result$`Pr(>F)`[1], digits = 4)
+)
+
+levene_table |> kable(
+      caption = "Levene's Test: Norris Variance Equality Across Years",
+      booktabs = TRUE) 
+  
+```
+
+
+A Brown-Forsythe test revealed significant heterogeneity in Norris's lap time variance across seasons (F(3, 3922) = 8.14, p < 0.001). Residual standard deviation decreased from 0.85% in 2022 to 0.65% in 2025, representing a 23% reduction in lap-to-lap variability. This suggests that improved consistency, rather than superior gains in mean pace, may better explain his championship competitiveness.
+
+We can apply this test to a handful of the top drivers and we can see that there is a variance change across all drivers year over year. 
+
+```{r brown-forsythe}
+top_drivers <- c("NOR", "VER", "LEC", "HAM", "PIA")
+
+lapply(top_drivers, function(d) {
+    driver_df <- model_df |> filter(Driver == d)
+    test <- leveneTest(resid ~ factor(year), data = driver_df, center = median)
+    data.frame(Driver = d, F_value = test$`F value`[1], p_value = test$`Pr(>F)`[1])
+}) |> bind_rows() |> kable()
+
+```
+
+
+```{r variance-direction}
+model_df |>
+    filter(Driver %in% c("NOR", "VER", "LEC", "HAM")) |>
+    group_by(Driver, year) |>
+    summarise(sd_resid = sd(resid), .groups = "drop") |>
+    pivot_wider(names_from = year, values_from = sd_resid, names_prefix = "sd_") |>
+    mutate(
+        change_22_25 = sd_2025 - sd_2022,
+        pct_change = (sd_2025 - sd_2022) / sd_2022 * 100
+    ) |> kable()
+```
+
+While several elite drivers exhibited statistically significant variance changes, Norris demonstrated the largest reduction in variability. Other top drivers showed relatively stable variance over the same period.
+
+
+```{r shrinking_residuals}
+
+#| fig-cap: "The 'Shrinking' Residuals: Norris's Path to Consistency"
+model_df |> 
+  filter(Driver == "NOR") |> 
+  ggplot(aes(x = factor(year), y = resid)) +
+  # Add a violin plot to show the 'shape' of consistency
+  geom_violin(fill = "#FF8700", alpha = 0.2, color = NA) + 
+  # Narrow the boxplot to focus on the IQR
+  geom_boxplot(fill = "#FF8700", width = 0.2, alpha = 0.8, 
+               outlier.alpha = 0.05, outlier.size = 0.5) +
+  # Zoom in on the primary lap-time range (e.g., +/- 2.5%) 
+  # coord_cartesian zooms without removing data from the calculation
+  coord_cartesian(ylim = c(-0.025, 0.025)) + 
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  labs(
+    title = "Evolution of Lando Norris's Performance Spread",
+    subtitle = "The narrowing distribution shows a 23% reduction in lap-to-lap variance.",
+    x = "Season",
+    y = "Residual (Deviation from Target Pace)"
+  ) +
+  theme_minimal() +
+  theme(panel.grid.minor = element_blank())
+
+
+```
+
+## Hypothesis Test Summary
+
+```{r summary-comparison}
+summary_table <- model_df |>
+  group_by(Driver, year) |>
+  summarise(
+    Mean = round(mean(resid) * 100, 4),
+    SD = round(sd(resid) * 100, 4),
+    N = n(),
+    .groups = "drop"
+  ) |>
+  arrange(Driver, year)
+
+
+```
+
+## Conclusions
+
+The evidence supports H1b over H1a. Norris improved in mean lap time at a rate comparable to the field, but uniquely reduced his lap-to-lap variance. In a points-based championship, this reduction in variability translates into fewer costly mistakes and more reliable finishes.
+
+Norris's 2025 championship is therefore best explained by improved consistency rather than superior raw speed.
+
+
+## Limitations and Future Work
+ 
+Several limitations remain. Fuel load is proxied by lap number, track evolution is not explicitly modeled, and aerodynamic effects from traffic are not captured. Future work could incorporate qualifying sessions, longer time horizons, and direct fuel estimates to refine inference.
+
+# Appendix
+
+## A. Full Model Summary
+
+```{r full-model-output}
+#| echo: true
+summary(mod)
+```
+
+
+## B. Driver Breakdown 
+
+| Driver Name | Abbreviation | Latest Team (2022–2025) |
+| :--- | :--- | :--- |
+| Max Verstappen | VER | Red Bull Racing |
+| Lando Norris | NOR | McLaren |
+| Oscar Piastri | PIA | McLaren |
+| Charles Leclerc | LEC | Ferrari |
+| Lewis Hamilton | HAM | Ferrari |
+| George Russell | RUS | Mercedes |
+| Kimi Antonelli | ANT | Mercedes |
+| Carlos Sainz | SAI | Williams |
+| Alexander Albon | ALB | Williams |
+| Fernando Alonso | ALO | Aston Martin |
+| Lance Stroll | STR | Aston Martin |
+| Pierre Gasly | GAS | Alpine |
+| Franco Colapinto | COL | Alpine |
+| Esteban Ocon | OCO | Haas |
+| Oliver Bearman | BEA | Haas |
+| Nico Hülkenberg | HUL | Kick Sauber |
+| Gabriel Bortoleto | BOR | Kick Sauber |
+| Isack Hadjar | HAD | Red Bull Racing |
+| Liam Lawson | LAW | Racing Bulls |
+| Jack Doohan | DOO | Alpine |
+| Yuki Tsunoda | TSU | Red Bull Racing (Reserve in '26) |
+| Sergio Perez | PER | Red Bull Racing (Retired end of '24) |
+| Daniel Ricciardo | RIC | Racing Bulls (Left mid-'24) |
+| Kevin Magnussen | MAG | Haas (Left end of '24) |
+| Valtteri Bottas | BOT | Kick Sauber (Left end of '24) |
+| Zhou Guanyu | ZHO | Kick Sauber (Left end of '24) |
+| Logan Sargeant | SAR | Williams (Left mid-'24) |
+| Nyck de Vries | DEV | AlphaTauri (Left mid-'23) |
+| Sebastian Vettel | VET | Aston Martin (Retired end of '22) |
+| Nicholas Latifi | LAT | Williams (Left end of '22) |
+| Mick Schumacher | MSC | Haas (Left end of '22) |
+
+## C. Source Code {.appendix}
+```{r all-code-appendix}
+#| echo: true
+#| eval: false
+#| ref.label: !expr knitr::all_labels()
+```

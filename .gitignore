@@ -1,0 +1,25 @@
+# WIP / not-yet-public brms work — kept private, revisited separately
+STA9797_Final_Project.qmd
+model_brms.rds
+model_brms_skewt.stan
+model_weather_minimal_2024.rds
+model_weather_moderate_moderate_2024.rds
+
+# Raw presentation recording — slides/ has the extracted, curated content instead
+video1720498645.mp4
+
+# Verification/scratch workspace — not part of the public analysis
+verify_run/
+
+# R environment / project cruft
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+renv/library/
+renv/staging/
+renv/python/
+renv/sandbox/
+
+# OS cruft
+.DS_Store
