@@ -2,7 +2,7 @@
 
 Lando Norris won his first F1 World Championship in 2025, defeating four-time champion Max Verstappen. This project asks a simple question: **did Norris get faster, or did he get more consistent?**
 
-Using a hierarchical mixed-effects model on ~73,000 race laps (2022–2025), driver performance is decomposed into two components — mean pace and lap-to-lap variance — after statistically isolating car/constructor development from driver skill. The answer: Norris's year-over-year gain in raw pace was unremarkable relative to the field, but his reduction in lap-to-lap variance was not. His residual standard deviation fell by roughly 23% from 2022 to 2025, a decline that is both statistically significant and unique among the sport's top drivers over the same period. In a championship decided by cumulative points rather than peak speed, consistency — not speed — looks like the better explanation for the title.
+Using a hierarchical mixed-effects model on ~73,000 race laps (2022–2025), driver performance is decomposed into two components,  mean pace and lap-to-lap variance , after statistically isolating car/constructor development from driver skill. The answer: Norris's year-over-year gain in raw pace was unremarkable relative to the field, but his reduction in lap-to-lap variance was not. His residual standard deviation fell by roughly 23% from 2022 to 2025, a decline that is both statistically significant and unique among the sport's top drivers over the same period. In a championship decided by cumulative points rather than peak speed, consistency looks like the better explanation for the title.
 
 ## What's here
 
